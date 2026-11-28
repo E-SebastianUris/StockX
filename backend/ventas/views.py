@@ -11,7 +11,6 @@ from .serializers import (
     MovimientoStockCreateSerializer,
 )
 from datetime import datetime
-from django.utils import timezone
 
 
 class VentaViewSet(
@@ -69,9 +68,6 @@ class VentaViewSet(
                 qs = qs.filter(fecha_venta__date__gte=fecha_desde_obj)
             if fecha_hasta_obj:
                 qs = qs.filter(fecha_venta__date__lte=fecha_hasta_obj)
-        elif params.get('historico', '').lower() not in ('true', '1', 'yes'):
-            qs = qs.filter(fecha_venta__date=timezone.now().date())
-
         return qs
 
     def get_serializer_class(self):

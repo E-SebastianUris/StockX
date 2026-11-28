@@ -227,6 +227,7 @@ class Command(BaseCommand):
         # Borramos ventas previas de prueba generadas por este seeder para evitar duplicación
         # pero preservando las del E2E si tienen otra descripción
         Venta.objects.filter(observaciones__startswith='[DEMO-DIA-NORMAL]').delete()
+        Venta.objects.filter(observaciones__startswith='[DEMO-HISTORICO]').delete()
 
         ventas_creadas = 0
         total_facturado_hoy = Decimal('0.00')
@@ -285,7 +286,7 @@ class Command(BaseCommand):
                 mov = MovimientoStock.objects.create(
                     producto=prod,
                     tipo='VENTA',
-                    cantidad=cant,
+                    cantidad=-cant,
                     motivo=f'Venta mostrador #{venta.id}',
                     usuario=vendedor,
                     venta=venta,
@@ -329,7 +330,7 @@ class Command(BaseCommand):
                     mov = MovimientoStock.objects.create(
                         producto=prod,
                         tipo='VENTA',
-                        cantidad=cant,
+                        cantidad=-cant,
                         motivo=f'Venta mostrador #{v_ant.id}',
                         usuario=vendedor,
                         venta=v_ant,

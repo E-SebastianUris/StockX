@@ -364,10 +364,26 @@ class VentasYMovimientosTests(APITestCase):
         })
         self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
 
-    def test_filtro_ventas_predeterminado_muestra_dia_actual(self):
+    def test_listado_sin_filtro_incluye_ventas_historicas(self):
         self.client.force_authenticate(user=self.admin)
+        venta_historica = Venta.objects.create(
+            vendedor=self.admin,
+            total=Decimal('50.00'),
+            observaciones='Venta histórica',
+        )
+        Venta.objects.filter(pk=venta_historica.pk).update(
+            fecha_venta=venta_historica.fecha_venta.replace(year=venta_historica.fecha_venta.year - 1)
+        )
+        venta_hoy = Venta.objects.create(
+            vendedor=self.admin,
+            total=Decimal('100.00'),
+            observaciones='Venta de hoy',
+        )
+
         res = self.client.get(reverse('venta-list'))
         self.assertEqual(res.status_code, status.HTTP_200_OK)
+        observaciones = {venta['observaciones'] for venta in res.data}
+        self.assertEqual(observaciones, {'Venta histórica', 'Venta de hoy'})
 
     def test_detalle_venta_historica_retrieve_retorna_200(self):
         """Verifica que el detalle de una venta pasada no sea filtrado por la fecha del día actual."""
