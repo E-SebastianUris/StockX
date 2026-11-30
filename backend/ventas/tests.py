@@ -1,4 +1,6 @@
 from decimal import Decimal
+from datetime import datetime
+from django.utils import timezone
 from django.urls import reverse
 from rest_framework import status
 from rest_framework.test import APITestCase
@@ -311,3 +313,131 @@ class VentasYMovimientosTests(APITestCase):
         self.assertEqual(res_detail.data['id'], venta_id)
         self.assertEqual(len(res_detail.data['detalles']), 1)
         self.assertEqual(res_detail.data['detalles'][0]['producto_nombre'], 'Alfajor Chocolate')
+
+    def test_ingreso_rechaza_fecha_de_vencimiento_vencida(self):
+        self.client.force_authenticate(user=self.admin)
+        res = self.client.post(reverse('movimientostock-list'), {
+            'producto_id': self.producto_a.id,
+            'tipo': 'INGRESO',
+            'cantidad': 5,
+            'motivo': 'Ingreso vencido',
+            'fecha_vencimiento_asociada': '2020-01-01',
+        }, format='json')
+
+        self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('fecha_vencimiento_asociada', res.data)
+
+    def test_venta_rechaza_producto_vencido(self):
+        self.producto_a.fecha_vencimiento = '2020-01-01'
+        self.producto_a.save(update_fields=['fecha_vencimiento'])
+        self.client.force_authenticate(user=self.vendedor)
+
+        res = self.client.post(reverse('venta-list'), {
+            'detalles': [{'producto_id': self.producto_a.id, 'cantidad': 1}],
+        }, format='json')
+
+        self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('detalles', res.data)
+
+    def test_venta_rechaza_producto_sin_stock(self):
+        self.producto_a.stock_actual = 0
+        self.producto_a.save(update_fields=['stock_actual'])
+        self.client.force_authenticate(user=self.vendedor)
+
+        res = self.client.post(reverse('venta-list'), {
+            'detalles': [{'producto_id': self.producto_a.id, 'cantidad': 1}],
+        }, format='json')
+
+        self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('detalles', res.data)
+
+    def test_filtro_ventas_rechaza_fecha_invalida(self):
+        self.client.force_authenticate(user=self.admin)
+        res = self.client.get(reverse('venta-list'), {'fecha_desde': '25-11-2026'})
+        self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_filtro_ventas_rechaza_rango_invertido(self):
+        self.client.force_authenticate(user=self.admin)
+        res = self.client.get(reverse('venta-list'), {
+            'fecha_desde': '2026-11-25',
+            'fecha_hasta': '2026-11-20',
+        })
+        self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_listado_sin_filtro_incluye_ventas_historicas(self):
+        self.client.force_authenticate(user=self.admin)
+        venta_historica = Venta.objects.create(
+            vendedor=self.admin,
+            total=Decimal('50.00'),
+            observaciones='Venta histórica',
+        )
+        Venta.objects.filter(pk=venta_historica.pk).update(
+            fecha_venta=venta_historica.fecha_venta.replace(year=venta_historica.fecha_venta.year - 1)
+        )
+        venta_hoy = Venta.objects.create(
+            vendedor=self.admin,
+            total=Decimal('100.00'),
+            observaciones='Venta de hoy',
+        )
+
+        res = self.client.get(reverse('venta-list'))
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        observaciones = {venta['observaciones'] for venta in res.data}
+        self.assertEqual(observaciones, {'Venta histórica', 'Venta de hoy'})
+
+    def test_detalle_venta_historica_retrieve_retorna_200(self):
+        """Verifica que el detalle de una venta pasada no sea filtrado por la fecha del día actual."""
+        venta_pasada = Venta.objects.create(
+            vendedor=self.vendedor,
+            total=Decimal('100.00'),
+            metodo_pago='EFECTIVO',
+        )
+        DetalleVenta.objects.create(
+            venta=venta_pasada,
+            producto=self.producto_a,
+            cantidad=1,
+            precio_unitario=Decimal('100.00'),
+            subtotal=Decimal('100.00'),
+        )
+        # Asignar fecha en el pasado
+        Venta.objects.filter(pk=venta_pasada.pk).update(
+            fecha_venta=timezone.make_aware(datetime(2020, 1, 15, 10, 0, 0))
+        )
+
+        self.client.force_authenticate(user=self.admin)
+        url = reverse('venta-detail', kwargs={'pk': venta_pasada.pk})
+        res = self.client.get(url)
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        self.assertEqual(res.data['id'], venta_pasada.id)
+        self.assertEqual(len(res.data['detalles']), 1)
+        self.assertEqual(res.data['detalles'][0]['producto'], self.producto_a.id)
+
+    def test_filtro_ventas_historico_retorna_todas_las_ventas(self):
+        """Verifica que el parámetro historico=true devuelva ventas independientemente de su fecha."""
+        venta_pasada = Venta.objects.create(
+            vendedor=self.vendedor,
+            total=Decimal('50.00'),
+            metodo_pago='EFECTIVO',
+        )
+        Venta.objects.filter(pk=venta_pasada.pk).update(
+            fecha_venta=timezone.make_aware(datetime(2020, 1, 15, 10, 0, 0))
+        )
+
+        self.client.force_authenticate(user=self.admin)
+        res = self.client.get(reverse('venta-list'), {'historico': 'true'})
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        ids = [v['id'] for v in res.data]
+        self.assertIn(venta_pasada.id, ids)
+
+    def test_filtro_movimientos_rechaza_fecha_invalida_y_rango_invertido(self):
+        self.client.force_authenticate(user=self.admin)
+        url = reverse('movimientostock-list')
+
+        res_fecha_invalida = self.client.get(url, {'fecha_desde': '15-01-2020'})
+        self.assertEqual(res_fecha_invalida.status_code, status.HTTP_400_BAD_REQUEST)
+
+        res_rango_invertido = self.client.get(url, {
+            'fecha_desde': '2026-11-25',
+            'fecha_hasta': '2026-11-20',
+        })
+        self.assertEqual(res_rango_invertido.status_code, status.HTTP_400_BAD_REQUEST)

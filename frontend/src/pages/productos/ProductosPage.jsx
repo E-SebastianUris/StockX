@@ -1,15 +1,17 @@
 import { useState, useEffect, useCallback } from 'react';
-import { useAuth } from '../../context/AuthContext';
-import { productosApi, categoriasApi } from '../../api/inventario';
+import { useAuth } from '../../context/useAuth';
+import { productosApi, categoriasApi, proveedoresApi } from '../../api/inventario';
 import Modal from '../../components/Modal';
 import ConfirmDialog from '../../components/ConfirmDialog';
 import PageHeader from '../../components/PageHeader';
+import { isFechaVencimientoValida } from './fechaVencimiento';
 
 export default function ProductosPage() {
   const { isAdmin } = useAuth();
 
   const [productos, setProductos] = useState([]);
   const [categorias, setCategorias] = useState([]);
+  const [proveedores, setProveedores] = useState([]);
   const [loading, setLoading] = useState(true);
 
   // Alertas contadores
@@ -33,6 +35,9 @@ export default function ProductosPage() {
     nombre: '',
     codigo_barra: '',
     categoria_id: '',
+    proveedor_id: '',
+    fecha_compra: '',
+    cantidad_compra: '',
     descripcion: '',
     precio_venta: '0',
     stock_actual: '0',
@@ -49,7 +54,7 @@ export default function ProductosPage() {
   const [deleting, setDeleting] = useState(false);
   const [deleteError, setDeleteError] = useState('');
 
-  // Cargar categorías para selector
+  // Cargar categorías y proveedores para selectores
   useEffect(() => {
     const fetchCategorias = async () => {
       try {
@@ -59,26 +64,40 @@ export default function ProductosPage() {
         console.error('Error al cargar categorías:', err);
       }
     };
-    fetchCategorias();
-  }, []);
 
-  // Cargar métricas de alertas activas
-  const loadAlertasCounters = useCallback(async () => {
-    try {
-      const [stockAlerts, vencAlerts] = await Promise.all([
-        productosApi.getAlertasStock(),
-        productosApi.getAlertasVencimiento(),
-      ]);
-      setAlertasStockCount(stockAlerts.length);
-      setAlertasVencCount(vencAlerts.length);
-    } catch (err) {
-      console.error('Error al obtener alertas:', err);
+    const fetchProveedores = async () => {
+      try {
+        const data = await proveedoresApi.getAll({ activo: true });
+        setProveedores(data);
+      } catch (err) {
+        console.error('Error al cargar proveedores:', err);
+      }
+    };
+
+    fetchCategorias();
+    if (isAdmin) {
+      fetchProveedores();
     }
-  }, []);
+  }, [isAdmin]);
 
   useEffect(() => {
-    loadAlertasCounters();
-  }, [loadAlertasCounters]);
+    let active = true;
+    Promise.all([
+      productosApi.getAlertasStock(),
+      productosApi.getAlertasVencimiento(),
+    ])
+      .then(([stockAlerts, vencAlerts]) => {
+        if (active) {
+          setAlertasStockCount(stockAlerts.length);
+          setAlertasVencCount(vencAlerts.length);
+        }
+      })
+      .catch((err) => console.error('Error al obtener alertas:', err));
+
+    return () => {
+      active = false;
+    };
+  }, []);
 
   // Cargar productos con filtros
   const loadProductos = useCallback(async () => {
@@ -112,6 +131,9 @@ export default function ProductosPage() {
       nombre: '',
       codigo_barra: '',
       categoria_id: categorias[0]?.id ? String(categorias[0].id) : '',
+      proveedor_id: proveedores[0]?.id ? String(proveedores[0].id) : '',
+      fecha_compra: '',
+      cantidad_compra: '',
       descripcion: '',
       precio_venta: '0',
       stock_actual: '0',
@@ -132,6 +154,13 @@ export default function ProductosPage() {
         nombre: detail.nombre,
         codigo_barra: detail.codigo_barra || '',
         categoria_id: detail.categoria?.id ? String(detail.categoria.id) : '',
+        proveedor_id: detail.proveedor?.id
+          ? String(detail.proveedor.id)
+          : detail.producto_proveedores?.[0]?.proveedor?.id
+            ? String(detail.producto_proveedores[0].proveedor.id)
+            : '',
+        fecha_compra: detail.fecha_compra || '',
+        cantidad_compra: detail.cantidad_compra || '',
         descripcion: detail.descripcion || '',
         precio_venta: String(detail.precio_venta ?? 0),
         stock_actual: String(detail.stock_actual ?? 0),
@@ -168,6 +197,26 @@ export default function ProductosPage() {
       setFormError('Debe seleccionar una categoría.');
       return;
     }
+    if (!formData.proveedor_id) {
+      setFormError('Debe seleccionar un proveedor.');
+      return;
+    }
+    if (!isFechaVencimientoValida(formData.fecha_vencimiento)) {
+      setFormError('La fecha de vencimiento no puede ser anterior a la fecha actual.');
+      return;
+    }
+    if (formData.fecha_compra && !formData.cantidad_compra) {
+      setFormError('Debe informar la cantidad comprada junto con la fecha de compra.');
+      return;
+    }
+    if (formData.cantidad_compra && !formData.fecha_compra) {
+      setFormError('Debe informar la fecha de compra junto con la cantidad comprada.');
+      return;
+    }
+    if (formData.cantidad_compra && Number(formData.cantidad_compra) < 1) {
+      setFormError('La cantidad comprada debe ser mayor a cero.');
+      return;
+    }
 
     setSaving(true);
     setFormError('');
@@ -176,9 +225,12 @@ export default function ProductosPage() {
       nombre: formData.nombre.trim(),
       codigo_barra: formData.codigo_barra.trim() || null,
       categoria_id: Number(formData.categoria_id),
+      proveedor_id: Number(formData.proveedor_id),
+      fecha_compra: formData.fecha_compra || null,
+      cantidad_compra: formData.cantidad_compra ? Number(formData.cantidad_compra) : null,
       descripcion: formData.descripcion.trim(),
       precio_venta: Number(formData.precio_venta) || 0,
-      stock_actual: parseInt(formData.stock_actual, 10) || 0,
+      ...(editingItem ? {} : { stock_actual: parseInt(formData.stock_actual, 10) || 0 }),
       stock_minimo: parseInt(formData.stock_minimo, 10) || 0,
       fecha_vencimiento: formData.fecha_vencimiento || null,
       activo: formData.activo,
@@ -192,7 +244,12 @@ export default function ProductosPage() {
       }
       setIsModalOpen(false);
       loadProductos();
-      loadAlertasCounters();
+      const [stockAlerts, vencAlerts] = await Promise.all([
+        productosApi.getAlertasStock(),
+        productosApi.getAlertasVencimiento(),
+      ]);
+      setAlertasStockCount(stockAlerts.length);
+      setAlertasVencCount(vencAlerts.length);
     } catch (err) {
       console.error('Error al guardar producto:', err);
       const errors = err.response?.data;
@@ -232,7 +289,12 @@ export default function ProductosPage() {
       setIsDeleteOpen(false);
       setDeleteId(null);
       loadProductos();
-      loadAlertasCounters();
+      const [stockAlerts, vencAlerts] = await Promise.all([
+        productosApi.getAlertasStock(),
+        productosApi.getAlertasVencimiento(),
+      ]);
+      setAlertasStockCount(stockAlerts.length);
+      setAlertasVencCount(vencAlerts.length);
     } catch (err) {
       console.error('Error al eliminar producto:', err);
       setDeleteError('No se pudo eliminar el producto. Podría tener movimientos o ventas asociadas.');
@@ -341,29 +403,37 @@ export default function ProductosPage() {
       </div>
 
       {/* Barra de Filtros y Búsqueda */}
-      <div className="bg-white dark:bg-zinc-900 p-4 rounded-2xl shadow-xs border border-gray-200/80 dark:border-zinc-800/80 flex flex-col md:flex-row gap-3">
+      <div className="bg-white dark:bg-zinc-900 p-4 rounded-2xl shadow-xs border border-gray-200/80 dark:border-zinc-800/80 grid grid-cols-1 md:grid-cols-12 gap-3">
         {/* Search */}
-        <div className="relative flex-1">
-          <input
-            type="text"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="Buscar por nombre o código de barra..."
-            className="w-full pl-10 pr-4 py-2 border border-gray-200 dark:border-zinc-700 rounded-xl text-sm bg-gray-50/50 dark:bg-zinc-800/60 text-gray-900 dark:text-zinc-100 focus:bg-white dark:focus:bg-zinc-800 focus:ring-2 focus:ring-blue-500 focus:outline-none transition"
-          />
-          <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
-            <svg className="w-4 h-4 text-gray-400 dark:text-zinc-500" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
-            </svg>
+        <div className="md:col-span-6">
+          <label className="block text-[11px] font-bold uppercase tracking-wider text-gray-500 dark:text-zinc-400 mb-1">
+            Buscar Producto
+          </label>
+          <div className="relative">
+            <input
+              type="text"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Buscar por nombre o código de barra..."
+              className="w-full pl-10 pr-4 py-2 border border-gray-200 dark:border-zinc-700 rounded-xl text-sm bg-gray-50/50 dark:bg-zinc-800/60 text-gray-900 dark:text-zinc-100 focus:bg-white dark:focus:bg-zinc-800 focus:ring-2 focus:ring-blue-500 focus:outline-none transition"
+            />
+            <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
+              <svg className="w-4 h-4 text-gray-400 dark:text-zinc-500" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
+              </svg>
+            </div>
           </div>
         </div>
 
         {/* Categoría Filter */}
-        <div className="w-full md:w-56">
+        <div className="md:col-span-3">
+          <label className="block text-[11px] font-bold uppercase tracking-wider text-gray-500 dark:text-zinc-400 mb-1">
+            Categoría
+          </label>
           <select
             value={selectedCategoria}
             onChange={(e) => setSelectedCategoria(e.target.value)}
-            className="w-full px-3 py-2 border border-gray-200 dark:border-zinc-700 rounded-xl text-sm focus:ring-2 focus:ring-blue-500 focus:outline-none bg-gray-50/50 dark:bg-zinc-800/60 text-gray-900 dark:text-zinc-100"
+            className="w-full px-3 py-2 border border-gray-200 dark:border-zinc-700 rounded-xl text-sm focus:ring-2 focus:ring-blue-500 focus:outline-none bg-gray-50/50 dark:bg-zinc-800/60 text-gray-900 dark:text-zinc-100 cursor-pointer"
           >
             <option value="">Todas las categorías</option>
             {categorias.map((cat) => (
@@ -375,11 +445,14 @@ export default function ProductosPage() {
         </div>
 
         {/* Alerta Filter */}
-        <div className="w-full md:w-48">
+        <div className="md:col-span-3">
+          <label className="block text-[11px] font-bold uppercase tracking-wider text-gray-500 dark:text-zinc-400 mb-1">
+            Estado de Stock
+          </label>
           <select
             value={alertaFiltro}
             onChange={(e) => setAlertaFiltro(e.target.value)}
-            className="w-full px-3 py-2 border border-gray-200 dark:border-zinc-700 rounded-xl text-sm focus:ring-2 focus:ring-blue-500 focus:outline-none bg-gray-50/50 dark:bg-zinc-800/60 text-gray-900 dark:text-zinc-100"
+            className="w-full px-3 py-2 border border-gray-200 dark:border-zinc-700 rounded-xl text-sm focus:ring-2 focus:ring-blue-500 focus:outline-none bg-gray-50/50 dark:bg-zinc-800/60 text-gray-900 dark:text-zinc-100 cursor-pointer"
           >
             <option value="">Todos los estados</option>
             <option value="alerta_stock">⚠️ Stock Bajo</option>
@@ -404,19 +477,19 @@ export default function ProductosPage() {
             <table className="w-full text-left text-sm text-gray-600 dark:text-zinc-300">
               <thead className="bg-gray-50/70 dark:bg-zinc-800/50 text-[11px] uppercase font-bold tracking-wider text-gray-500 dark:text-zinc-400 border-b border-gray-100 dark:border-zinc-800">
                 <tr>
-                  <th className="px-6 py-3.5">Producto</th>
-                  <th className="px-6 py-3.5">Categoría</th>
-                  <th className="px-6 py-3.5">Precio Venta</th>
-                  <th className="px-6 py-3.5">Stock</th>
-                  <th className="px-6 py-3.5">Vencimiento</th>
-                  <th className="px-6 py-3.5">Estado</th>
-                  <th className="px-6 py-3.5 text-right">Acciones</th>
+                  <th className="px-4 py-3.5">Producto</th>
+                  <th className="px-4 py-3.5">Categoría</th>
+                  <th className="px-4 py-3.5">Precio Venta</th>
+                  <th className="px-4 py-3.5">Stock</th>
+                  <th className="px-4 py-3.5">Vencimiento</th>
+                  <th className="px-4 py-3.5">Estado</th>
+                  <th className="px-4 py-3.5 text-right sticky right-0 bg-gray-50/95 dark:bg-zinc-800/95 backdrop-blur-xs shadow-xs">Acciones</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-gray-100 dark:divide-zinc-800/70">
                 {productos.map((prod) => (
                   <tr key={prod.id} className="hover:bg-gray-50/60 dark:hover:bg-zinc-800/40 transition">
-                    <td className="px-6 py-4">
+                    <td className="px-4 py-3.5">
                       <div className="font-semibold text-gray-900 dark:text-zinc-100">{prod.nombre}</div>
                       {prod.codigo_barra && (
                         <div className="text-xs text-gray-400 dark:text-zinc-500 font-mono mt-0.5">
@@ -424,15 +497,16 @@ export default function ProductosPage() {
                         </div>
                       )}
                     </td>
-                    <td className="px-6 py-4">
-                      <span className="px-2.5 py-1 rounded-lg text-xs bg-gray-100 dark:bg-zinc-800 text-gray-700 dark:text-zinc-300 font-medium border border-gray-200/60 dark:border-zinc-700/60">
+                    <td className="px-4 py-3.5">
+                      <span className="inline-flex items-center px-2 py-0.5 rounded-lg text-xs font-semibold bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300 border border-blue-200/60 dark:border-blue-900/40 whitespace-nowrap shadow-2xs">
+                        <span className="w-1.5 h-1.5 rounded-full bg-blue-500 dark:bg-blue-400 mr-1.5 shrink-0"></span>
                         {prod.categoria_nombre || 'Sin categoría'}
                       </span>
                     </td>
-                    <td className="px-6 py-4 font-bold text-gray-900 dark:text-zinc-100">
+                    <td className="px-4 py-3.5 font-bold text-gray-900 dark:text-zinc-100 whitespace-nowrap">
                       ${Number(prod.precio_venta).toLocaleString('es-AR', { minimumFractionDigits: 2 })}
                     </td>
-                    <td className="px-6 py-4">
+                    <td className="px-4 py-3.5 whitespace-nowrap">
                       <div className="flex items-center space-x-1.5">
                         <span className="font-extrabold text-gray-900 dark:text-zinc-100">{prod.stock_actual}</span>
                         <span className="text-xs text-gray-400 dark:text-zinc-500">(mín: {prod.stock_minimo})</span>
@@ -447,12 +521,12 @@ export default function ProductosPage() {
                         </span>
                       ) : null}
                     </td>
-                    <td className="px-6 py-4">
+                    <td className="px-4 py-3.5 whitespace-nowrap">
                       {getVencimientoBadge(prod.fecha_vencimiento) || '-'}
                     </td>
-                    <td className="px-6 py-4">
+                    <td className="px-4 py-3.5 whitespace-nowrap">
                       <span
-                        className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold ${
+                        className={`inline-flex items-center px-2 py-0.5 rounded-full text-xs font-semibold ${
                           prod.activo
                             ? 'bg-emerald-100 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300 border border-emerald-200/60 dark:border-emerald-800/50'
                             : 'bg-gray-100 dark:bg-zinc-800 text-gray-600 dark:text-zinc-400 border border-gray-200 dark:border-zinc-700'
@@ -461,10 +535,10 @@ export default function ProductosPage() {
                         {prod.activo ? 'Activo' : 'Inactivo'}
                       </span>
                     </td>
-                    <td className="px-6 py-4 text-right space-x-2 whitespace-nowrap">
+                    <td className="px-4 py-3.5 text-right space-x-1.5 whitespace-nowrap sticky right-0 bg-white/95 dark:bg-zinc-900/95 backdrop-blur-xs">
                       <button
                         onClick={() => handleOpenDetail(prod)}
-                        className="inline-flex items-center px-2.5 py-1 text-xs font-semibold text-gray-700 dark:text-zinc-300 bg-white dark:bg-zinc-800 border border-gray-300 dark:border-zinc-700 rounded-lg hover:bg-gray-50 dark:hover:bg-zinc-700/60 shadow-xs transition"
+                        className="inline-flex items-center px-2 py-1 text-xs font-semibold text-gray-700 dark:text-zinc-300 bg-white dark:bg-zinc-800 border border-gray-300 dark:border-zinc-700 rounded-lg hover:bg-gray-50 dark:hover:bg-zinc-700/60 shadow-xs transition"
                         title="Ver detalle completo e historial de compras"
                       >
                         Ver Detalle
@@ -473,13 +547,13 @@ export default function ProductosPage() {
                         <>
                           <button
                             onClick={() => handleOpenEdit(prod)}
-                            className="inline-flex items-center px-2.5 py-1 text-xs font-semibold text-blue-700 dark:text-blue-300 bg-blue-50 dark:bg-blue-950/60 border border-blue-200/80 dark:border-blue-900/60 rounded-lg hover:bg-blue-100 dark:hover:bg-blue-900/40 transition"
+                            className="inline-flex items-center px-2 py-1 text-xs font-semibold text-blue-700 dark:text-blue-300 bg-blue-50 dark:bg-blue-950/60 border border-blue-200/80 dark:border-blue-900/60 rounded-lg hover:bg-blue-100 dark:hover:bg-blue-900/40 transition"
                           >
                             Editar
                           </button>
                           <button
                             onClick={() => handleOpenDelete(prod.id)}
-                            className="inline-flex items-center px-2.5 py-1 text-xs font-semibold text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/60 border border-rose-200/80 dark:border-rose-900/60 rounded-lg hover:bg-rose-100 dark:hover:bg-rose-900/40 transition"
+                            className="inline-flex items-center px-2 py-1 text-xs font-semibold text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/60 border border-rose-200/80 dark:border-rose-900/60 rounded-lg hover:bg-rose-100 dark:hover:bg-rose-900/40 transition"
                           >
                             Eliminar
                           </button>
@@ -511,8 +585,13 @@ export default function ProductosPage() {
             {/* Resumen */}
             <div className="grid grid-cols-2 sm:grid-cols-3 gap-3.5 bg-gray-50 dark:bg-zinc-800/50 p-4 rounded-xl border border-gray-200/80 dark:border-zinc-700/60 text-sm">
               <div>
-                <p className="text-[11px] text-gray-500 dark:text-zinc-400 uppercase font-bold tracking-wider">Categoría</p>
-                <p className="font-semibold text-gray-900 dark:text-zinc-100 mt-0.5">{detailItem.categoria?.nombre || '-'}</p>
+                <p className="text-[11px] text-gray-500 dark:text-zinc-400 uppercase font-bold tracking-wider mb-1">Categoría</p>
+                <div>
+                  <span className="inline-flex items-center px-2.5 py-1 rounded-lg text-xs font-semibold bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300 border border-blue-200/60 dark:border-blue-900/40 whitespace-nowrap shadow-2xs">
+                    <span className="w-1.5 h-1.5 rounded-full bg-blue-500 dark:bg-blue-400 mr-1.5 shrink-0"></span>
+                    {detailItem.categoria?.nombre || detailItem.categoria_nombre || '-'}
+                  </span>
+                </div>
               </div>
               <div>
                 <p className="text-[11px] text-gray-500 dark:text-zinc-400 uppercase font-bold tracking-wider">Código Barra</p>
@@ -677,6 +756,25 @@ export default function ProductosPage() {
                 </select>
               </div>
 
+              <div>
+                <label className="block text-xs font-bold uppercase tracking-wider text-gray-600 dark:text-zinc-400 mb-1">
+                  Proveedor <span className="text-red-500">*</span>
+                </label>
+                <select
+                  required
+                  value={formData.proveedor_id}
+                  onChange={(e) => setFormData({ ...formData, proveedor_id: e.target.value })}
+                  className="w-full px-3.5 py-2.5 border border-gray-200 dark:border-zinc-700 rounded-xl text-sm focus:ring-2 focus:ring-blue-500 focus:outline-none bg-gray-50/50 dark:bg-zinc-800/50 text-gray-900 dark:text-zinc-100"
+                >
+                  <option value="">Seleccionar proveedor...</option>
+                  {proveedores.map((prov) => (
+                    <option key={prov.id} value={prov.id}>
+                      {prov.nombre}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
               {/* Precio Costo solo lectura si editamos */}
               {editingItem && (
                 <div>
@@ -706,18 +804,20 @@ export default function ProductosPage() {
                 />
               </div>
 
-              <div>
-                <label className="block text-xs font-bold uppercase tracking-wider text-gray-600 dark:text-zinc-400 mb-1">
-                  Stock Actual
-                </label>
-                <input
-                  type="number"
-                  min="0"
-                  value={formData.stock_actual}
-                  onChange={(e) => setFormData({ ...formData, stock_actual: e.target.value })}
-                  className="w-full px-3.5 py-2.5 border border-gray-200 dark:border-zinc-700 rounded-xl text-sm bg-gray-50/50 dark:bg-zinc-800/50 text-gray-900 dark:text-zinc-100 focus:bg-white dark:focus:bg-zinc-800 focus:ring-2 focus:ring-blue-500 focus:outline-none"
-                />
-              </div>
+              {!editingItem && (
+                <div>
+                  <label className="block text-xs font-bold uppercase tracking-wider text-gray-600 dark:text-zinc-400 mb-1">
+                    Stock Inicial
+                  </label>
+                  <input
+                    type="number"
+                    min="0"
+                    value={formData.stock_actual}
+                    onChange={(e) => setFormData({ ...formData, stock_actual: e.target.value })}
+                    className="w-full px-3.5 py-2.5 border border-gray-200 dark:border-zinc-700 rounded-xl text-sm bg-gray-50/50 dark:bg-zinc-800/50 text-gray-900 dark:text-zinc-100 focus:bg-white dark:focus:bg-zinc-800 focus:ring-2 focus:ring-blue-500 focus:outline-none"
+                  />
+                </div>
+              )}
 
               <div>
                 <label className="block text-xs font-bold uppercase tracking-wider text-gray-600 dark:text-zinc-400 mb-1">
@@ -743,6 +843,38 @@ export default function ProductosPage() {
                   className="w-full px-3.5 py-2.5 border border-gray-200 dark:border-zinc-700 rounded-xl text-sm bg-gray-50/50 dark:bg-zinc-800/50 text-gray-900 dark:text-zinc-100 focus:bg-white dark:focus:bg-zinc-800 focus:ring-2 focus:ring-blue-500 focus:outline-none"
                 />
               </div>
+
+              <div>
+                <label className="block text-xs font-bold uppercase tracking-wider text-gray-600 dark:text-zinc-400 mb-1">
+                  Fecha de compra <span className="text-gray-400">(opcional)</span>
+                </label>
+                <input
+                  type="date"
+                  value={formData.fecha_compra}
+                  onChange={(e) => setFormData({ ...formData, fecha_compra: e.target.value })}
+                  className="w-full px-3.5 py-2.5 border border-gray-200 dark:border-zinc-700 rounded-xl text-sm bg-gray-50/50 dark:bg-zinc-800/50 text-gray-900 dark:text-zinc-100 focus:ring-2 focus:ring-blue-500 focus:outline-none"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold uppercase tracking-wider text-gray-600 dark:text-zinc-400 mb-1">
+                  Cantidad comprada <span className="text-gray-400">(opcional)</span>
+                </label>
+                <input
+                  type="number"
+                  min="1"
+                  step="1"
+                  value={formData.cantidad_compra}
+                  onChange={(e) => setFormData({ ...formData, cantidad_compra: e.target.value })}
+                  className="w-full px-3.5 py-2.5 border border-gray-200 dark:border-zinc-700 rounded-xl text-sm bg-gray-50/50 dark:bg-zinc-800/50 text-gray-900 dark:text-zinc-100 focus:ring-2 focus:ring-blue-500 focus:outline-none"
+                />
+              </div>
+
+              {formData.proveedor_id && (!formData.fecha_compra || !formData.cantidad_compra) && (
+                <p className="md:col-span-2 text-xs text-amber-700 dark:text-amber-400">
+                  Si no informás fecha y cantidad de compra, el proveedor seleccionado no quedará asociado en el historial ProductoProveedor.
+                </p>
+              )}
 
               <div className="flex items-center pt-5">
                 <input

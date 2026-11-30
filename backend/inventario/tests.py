@@ -4,6 +4,7 @@ from rest_framework.test import APITestCase
 
 from authentication.models import Usuario
 from .models import Categoria, Producto, ProductoProveedor, Proveedor
+from ventas.models import MovimientoStock
 
 
 class InventarioRolePermissionsTests(APITestCase):
@@ -30,6 +31,7 @@ class InventarioRolePermissionsTests(APITestCase):
             'precio_venta': '250.00',
             'stock_actual': 10,
             'stock_minimo': 3,
+            'proveedor_id': self.proveedor.id,
         }
 
     def test_unauthenticated_users_cannot_access_protected_endpoints(self):
@@ -95,7 +97,12 @@ class InventarioRolePermissionsTests(APITestCase):
                     self.client.patch(detail_url, {'nombre': f'{basename} actualizado'}, format='json').status_code,
                     status.HTTP_200_OK,
                 )
-                self.assertEqual(self.client.delete(detail_url).status_code, status.HTTP_204_NO_CONTENT)
+                delete_status = self.client.delete(detail_url).status_code
+                if basename == 'producto':
+                    self.assertEqual(delete_status, status.HTTP_409_CONFLICT)
+                    self.assertTrue(Producto.objects.filter(id=resource_id).exists())
+                else:
+                    self.assertEqual(delete_status, status.HTTP_204_NO_CONTENT)
 
     def test_product_validation_and_category_integrity_errors_are_client_errors(self):
         self.authenticate(self.admin)
@@ -136,3 +143,132 @@ class InventarioRolePermissionsTests(APITestCase):
 
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         self.assertEqual(response.data['producto_proveedores'][0]['proveedor']['id'], self.proveedor.id)
+
+    def test_product_expiry_cannot_be_in_the_past(self):
+        self.authenticate(self.admin)
+        payload = self.producto_payload()
+        payload.update({
+            'fecha_vencimiento': '2020-01-01',
+            'proveedor_id': self.proveedor.id,
+        })
+
+        response = self.client.post(reverse('producto-list'), payload, format='json')
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('fecha_vencimiento', response.data)
+
+    def test_admin_can_create_product_with_supplier_without_fake_purchase(self):
+        self.authenticate(self.admin)
+        payload = self.producto_payload()
+        payload.update({
+            'fecha_vencimiento': '2030-12-31',
+            'proveedor_id': self.proveedor.id,
+        })
+
+        response = self.client.post(reverse('producto-list'), payload, format='json')
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        producto = Producto.objects.get(id=response.data['id'])
+        self.assertFalse(
+            ProductoProveedor.objects.filter(
+                producto=producto,
+                proveedor=self.proveedor,
+            ).exists()
+        )
+
+    def test_producto_nuevo_requiere_proveedor(self):
+        self.authenticate(self.admin)
+        payload = self.producto_payload()
+        payload.pop('proveedor_id', None)
+
+        response = self.client.post(reverse('producto-list'), payload, format='json')
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('proveedor_id', response.data)
+
+    def test_crear_producto_sin_compra_no_crea_producto_proveedor(self):
+        self.authenticate(self.admin)
+        payload = self.producto_payload()
+        payload['proveedor_id'] = self.proveedor.id
+
+        response = self.client.post(reverse('producto-list'), payload, format='json')
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        producto = Producto.objects.get(id=response.data['id'])
+        self.assertFalse(
+            ProductoProveedor.objects.filter(
+                producto=producto,
+                proveedor=self.proveedor,
+            ).exists()
+        )
+
+    def test_crear_producto_con_compra_real_crea_producto_proveedor(self):
+        self.authenticate(self.admin)
+        payload = self.producto_payload()
+        payload.update({
+            'proveedor_id': self.proveedor.id,
+            'fecha_compra': '2026-10-01',
+            'cantidad_compra': 10,
+        })
+
+        response = self.client.post(reverse('producto-list'), payload, format='json')
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        producto = Producto.objects.get(id=response.data['id'])
+        asociacion = ProductoProveedor.objects.get(
+            producto=producto,
+            proveedor=self.proveedor,
+        )
+        self.assertEqual(asociacion.cantidad_compra, 10)
+        self.assertEqual(str(asociacion.fecha_compra), '2026-10-01')
+
+    def test_compra_real_requiere_fecha_y_cantidad(self):
+        self.authenticate(self.admin)
+
+        solo_fecha = self.producto_payload()
+        solo_fecha.update({
+            'proveedor_id': self.proveedor.id,
+            'fecha_compra': '2026-10-01',
+        })
+        res_fecha = self.client.post(reverse('producto-list'), solo_fecha, format='json')
+        self.assertEqual(res_fecha.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('cantidad_compra', res_fecha.data)
+
+        solo_cantidad = self.producto_payload()
+        solo_cantidad.update({
+            'proveedor_id': self.proveedor.id,
+            'cantidad_compra': 10,
+        })
+        res_cantidad = self.client.post(reverse('producto-list'), solo_cantidad, format='json')
+        self.assertEqual(res_cantidad.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('fecha_compra', res_cantidad.data)
+
+    def test_alta_con_stock_inicial_crea_movimiento_ingreso(self):
+        self.authenticate(self.admin)
+        payload = self.producto_payload()
+        payload['stock_actual'] = 10
+
+        response = self.client.post(reverse('producto-list'), payload, format='json')
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        producto = Producto.objects.get(id=response.data['id'])
+        self.assertEqual(producto.stock_actual, 10)
+        movimiento = MovimientoStock.objects.get(producto=producto)
+        self.assertEqual(movimiento.tipo, 'INGRESO')
+        self.assertEqual(movimiento.cantidad, 10)
+        self.assertEqual(movimiento.usuario, self.admin)
+        self.assertIn('Stock inicial', movimiento.motivo)
+
+    def test_patch_stock_actual_directo_es_rechazado(self):
+        self.authenticate(self.admin)
+
+        response = self.client.patch(
+            reverse('producto-detail', args=[self.producto.id]),
+            {'stock_actual': 999},
+            format='json',
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('stock_actual', response.data)
+        self.producto.refresh_from_db()
+        self.assertEqual(self.producto.stock_actual, 2)
